@@ -13,6 +13,7 @@ import streamlit as st
 
 from entsog import SERIES
 from store import fetch_live, load_flows, source_text
+from yoy import complete_day, render_yoy, yoy_by_month, yoy_delta
 
 st.set_page_config(page_title="FinBalt Gas Supply", page_icon="⛽", layout="wide")
 
@@ -55,6 +56,18 @@ def load_all(start, end, force_live=False):
     else:
         raw = pd.DataFrame(columns=["day", "TWh", "group", "series"])
     return raw, failed, dupes, info
+
+
+TOTAL_COL = "Total supply"
+
+
+def build_daily(raw):
+    """Daily TWh per source (Inčukalns overrides are monthly, applied in YoY)."""
+    g = raw.pivot_table(index="day", columns="group", values="TWh", aggfunc="sum")
+    g = g.reindex(columns=list(COLUMNS)).fillna(0.0).rename(columns=COLUMNS)
+    g[TOTAL_COL] = g[SUPPLY_COLS].sum(axis=1)
+    g.columns.name = None
+    return g.sort_index()
 
 
 def build_monthly(raw):
@@ -119,16 +132,35 @@ latest = df_display.index[-1]
 month_end = pd.Period(latest, freq="M").end_time.date()
 partial = last_day < month_end
 
-# --- KPI cards
+# Year-on-year for the months shown (latest month like-for-like). The manual
+# Inčukalns values also go into the total of their months.
+YOY_COLS = [TOTAL_COL] + SUPPLY_COLS
+daily = build_daily(raw)
+overrides = {}
+for m, value in INC_OVERRIDES.items():
+    reported = daily[daily.index.str[:7] == m]
+    others = reported[[c for c in SUPPLY_COLS if c != COLUMNS["INC"]]].sum().sum()
+    overrides[m] = {COLUMNS["INC"]: value, TOTAL_COL: value + others}
+complete = complete_day(raw, last_day)
+yoy_cur, yoy_prev, yoy_pct, yoy_cutoff = yoy_by_month(
+    daily, list(df_display.index), complete, YOY_COLS, overrides)
+
+# --- KPI cards (delta_color "off": more or less gas is not good or bad as such)
 label = f"{latest} (partial, data through {last_day})" if partial else latest
 st.subheader(f"Latest month overview: {label}")
 row = df_display.loc[latest]
 k = st.columns(5)
-k[0].metric("Total supply", f"{row.sum():.1f} TWh")
-k[1].metric("Inčukalns withdrawal", f"{row[COLUMNS['INC']]:.1f} TWh")
-k[2].metric("GIPL", f"{row[COLUMNS['GIPL']]:.1f} TWh")
-k[3].metric("Klaipėda LNG", f"{row[COLUMNS['KLP']]:.1f} TWh")
-k[4].metric("Inkoo + Hamina LNG", f"{row[COLUMNS['FI_LNG']]:.1f} TWh")
+k[0].metric("Total supply", f"{row.sum():.1f} TWh",
+            yoy_delta(yoy_pct, latest, TOTAL_COL), delta_color="off")
+for i, (grp, name) in enumerate([("INC", "Inčukalns withdrawal"), ("GIPL", "GIPL"),
+                                 ("KLP", "Klaipėda LNG"),
+                                 ("FI_LNG", "Inkoo + Hamina LNG")], start=1):
+    k[i].metric(name, f"{row[COLUMNS[grp]]:.1f} TWh",
+                yoy_delta(yoy_pct, latest, COLUMNS[grp]), delta_color="off")
+if yoy_cutoff:
+    st.caption(f"YoY for {latest} compares days 1–{yoy_cutoff} with the same days "
+               f"a year earlier ({complete} is the last day with data for every "
+               "series).")
 
 st.markdown("---")
 
@@ -167,6 +199,15 @@ st.download_button(
     file_name=f"finbalt_gas_supply_{latest}.csv",
     mime="text/csv",
 )
+
+st.markdown("---")
+
+# --- Year-on-year by month
+render_yoy(yoy_cur, yoy_prev, yoy_pct, yoy_cutoff, complete, latest, YOY_COLS,
+           key="yoy", file_prefix="finbalt_gas_supply",
+           notes=["Inčukalns withdrawal is seasonal, so single months can swing "
+                  "strongly. January–April 2025 use the manually entered "
+                  "Inčukalns values."])
 
 # --- Method and data quality
 with st.expander("Method and caveats"):
